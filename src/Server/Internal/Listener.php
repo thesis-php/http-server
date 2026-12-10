@@ -1,0 +1,330 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Thesis\Http\Server\Internal;
+
+use Psr\Clock\ClockInterface;
+use Thesis\Async\Cancelled;
+use Thesis\Async\Deferred;
+use Thesis\Async\Group;
+use Thesis\Dispatcher;
+use Thesis\Http\ContentCoding\Internal\Codings;
+use Thesis\Http\ContentDecoder;
+use Thesis\Http\Server\Config;
+use Thesis\Http\Server\Config\TrustedProxy;
+use Thesis\Http\Server\Context;
+use Thesis\Http\Server\Event;
+use Thesis\Http\Server\RequestIdGenerator;
+use Thesis\Net\Address;
+use Thesis\Net\Server;
+use Thesis\Net\ServerTls;
+use Thesis\Net\Socket;
+use Thesis\Net\SocketClosed;
+use Thesis\Net\TlsFailed;
+use Time\Duration;
+use function Thesis\Async\async;
+use function Thesis\Async\now;
+use function Thesis\Async\timeout;
+use function Thesis\Async\timeoutOr;
+use function Thesis\Http\Internal\quote;
+use const Thesis\Time\ZERO_DURATION;
+
+/**
+ * @internal
+ * @phpstan-import-type HandlerClosure from \Thesis\Http\Server
+ */
+final class Listener
+{
+    public ?Address $address {
+        get => $this->socketListener->isClosed ? null : $this->socketListener->address;
+    }
+
+    public private(set) bool $isReady = false;
+
+    /**
+     * @var \SplObjectStorage<Connection, Socket>
+     */
+    private readonly \SplObjectStorage $connections;
+
+    /**
+     * @var ?Deferred<null>
+     */
+    private ?Deferred $drained = null;
+
+    private ?Duration $shutdownStarted = null;
+
+    private int $forcedConnections = 0;
+
+    /**
+     * @var ?Deferred<null>
+     */
+    private ?Deferred $slotAvailable = null;
+
+    private readonly ?Dispatcher $connectionAccepted;
+
+    private readonly ?Dispatcher $connectionClosed;
+
+    private readonly ?Dispatcher $requestStarted;
+
+    private readonly ?Dispatcher $requestEnded;
+
+    /**
+     * @param HandlerClosure $handler
+     * @param Codings<ContentDecoder> $decoders
+     * @param positive-int $maxConnections
+     */
+    public function __construct(
+        private readonly Server $socketListener,
+        private readonly \Closure $handler,
+        private readonly Config $config,
+        private readonly Codings $decoders,
+        private readonly ?ServerTls $tls,
+        private readonly int $maxConnections,
+        private readonly Context $context,
+        private readonly ClockInterface $clock,
+        private readonly RequestIdGenerator $requestIdGenerator,
+        private readonly ?TrustedProxy $trustedProxy = null,
+    ) {
+        $this->connections = new \SplObjectStorage();
+        $this->connectionAccepted = $context->dispatcher->for(Event\ConnectionAccepted::class);
+        $this->connectionClosed = $context->dispatcher->for(Event\ConnectionClosed::class);
+        $this->requestStarted = $context->dispatcher->for(Event\RequestStarted::class);
+        $this->requestEnded = $context->dispatcher->for(Event\RequestEnded::class);
+    }
+
+    public function run(): void
+    {
+        try {
+            async($this->serve(...), label: 'HTTP listener tasks');
+        } finally {
+            $this->socketListener->close();
+            $this->context->dispatcher->dispatch(new Event\ServerStopped(
+                address: $this->socketListener->address,
+                forcedConnections: $this->forcedConnections,
+            ));
+        }
+    }
+
+    public function stop(?Duration $shutdownStarted = null): void
+    {
+        $this->shutdownStarted ??= $shutdownStarted ?? now();
+        $this->socketListener->close();
+
+        foreach ($this->connections as $connection) {
+            $connection->stop();
+        }
+    }
+
+    private function serve(Group $group): void
+    {
+        $idle = self::deadlines($group, $this->config->idleTimeout);
+        $writes = ($this->config->writeTimeout <=> $this->config->idleTimeout) === 0
+            ? $idle
+            : self::deadlines($group, $this->config->writeTimeout);
+        $acceptor = $group->daemon(fn() => $this->accept($group, $idle, $writes), label: 'HTTP accept');
+
+        try {
+            $this->isReady = true;
+            $this->context->dispatcher->dispatch(new Event\ServerStarted(
+                address: $this->socketListener->address,
+                tls: $this->tls !== null,
+            ));
+
+            try {
+                $this->socketListener->awaitClose();
+            } finally {
+                $this->stop();
+                $this->context->dispatcher->dispatch(new Event\ServerStopping(
+                    address: $this->socketListener->address,
+                    connections: $this->connections->count(),
+                    timeout: $this->config->shutdownTimeout,
+                ));
+            }
+            $acceptor->cancel();
+
+            if ($this->connections->count() > 0) {
+                $this->drained = new Deferred();
+                \assert($this->shutdownStarted !== null);
+                $remaining = $this->config->shutdownTimeout->sub(now()->sub($this->shutdownStarted));
+
+                if ($remaining > ZERO_DURATION) {
+                    timeoutOr($remaining, $this->drained->await(...));
+                }
+
+                foreach ($this->connections as $connection) {
+                    if (!$this->connections[$connection]->isClosed) {
+                        ++$this->forcedConnections;
+                    }
+                }
+            }
+        } finally {
+            $this->socketListener->close();
+            $group->cancelChildren();
+
+            foreach ($this->connections as $connection) {
+                $connection->close();
+            }
+        }
+    }
+
+    private static function deadlines(Group $group, Duration $timeout): ?SocketDeadlines
+    {
+        return $timeout > ZERO_DURATION ? new SocketDeadlines($group, $timeout) : null;
+    }
+
+    private function accept(Group $group, ?SocketDeadlines $idle, ?SocketDeadlines $writes): void
+    {
+        while (!$this->socketListener->isClosed) {
+            if ($this->connections->count() >= $this->maxConnections) {
+                $this->slotAvailable = new Deferred();
+
+                try {
+                    $this->slotAvailable->await();
+                } finally {
+                    $this->slotAvailable = null;
+                }
+            }
+            $socket = $this->socketListener->accept();
+
+            if ($socket === null) {
+                return;
+            }
+
+            $connection = new Connection(
+                input: $socket,
+                output: $socket,
+                config: $this->config,
+                idle: $idle,
+                writes: $writes,
+                requestStarted: $this->requestStarted,
+                requestEnded: $this->requestEnded,
+                dispatcher: $this->context->dispatcher,
+                clock: $this->clock,
+            );
+            $this->connections[$connection] = $socket;
+            $connection->task = $group->daemon(
+                body: fn() => $this->serveConnection($socket, $connection),
+                label: 'HTTP connection',
+            );
+        }
+    }
+
+    private function serveConnection(Socket $socket, Connection $connection): void
+    {
+        try {
+            $this->connectionAccepted?->dispatch(new Event\ConnectionAccepted(
+                localAddress: $socket->localAddress,
+                remoteAddress: $socket->remoteAddress,
+            ));
+
+            if ($socket->isClosed) {
+                return;
+            }
+
+            $tls = $this->tls;
+
+            if ($tls !== null && !$this->negotiateTls($socket, $tls)) {
+                return;
+            }
+
+            $connection->run(
+                context: $this->context,
+                handler: $this->handler,
+                scheme: $socket->tls === null ? 'http' : 'https',
+                fromTrustedProxy: $this->trustedProxy?->matches($socket->remoteAddress) ?? false,
+                decoders: $this->decoders,
+                requestIdGenerator: $this->requestIdGenerator,
+            );
+        } catch (Cancelled $cancelled) {
+            throw $cancelled;
+        } catch (\Throwable $error) {
+            if (!($error instanceof SocketClosed && $this->socketListener->isClosed)) {
+                $this->notifyConnectionEnd(new Event\ConnectionHandlingFailed(
+                    localAddress: $socket->localAddress,
+                    remoteAddress: $socket->remoteAddress,
+                    error: $error,
+                ));
+            }
+        } finally {
+            $connection->close();
+            unset($this->connections[$connection]);
+
+            if ($this->slotAvailable !== null && !$this->slotAvailable->isDone) {
+                $this->slotAvailable->complete(null);
+            }
+
+            if ($this->connections->count() === 0) {
+                $this->drained?->complete(null);
+            }
+
+            if ($this->connectionClosed !== null) {
+                $this->notifyConnectionEnd(new Event\ConnectionClosed(
+                    localAddress: $socket->localAddress,
+                    remoteAddress: $socket->remoteAddress,
+                ));
+            }
+        }
+    }
+
+    private function negotiateTls(Socket $socket, ServerTls $tls): bool
+    {
+        try {
+            timeout($this->config->tlsHandshakeTimeout, static fn() => $socket->enableTls($tls));
+
+            $protocol = $socket->tls?->alpnProtocol;
+
+            if ($protocol !== null && $protocol !== 'http/1.1') {
+                throw new TlsFailed('The negotiated TLS application protocol is not HTTP/1.1.');
+            }
+        } catch (\Throwable $error) {
+            if ($error instanceof Cancelled) {
+                throw $error;
+            }
+
+            if ($error instanceof SocketClosed && $this->socketListener->isClosed) {
+                return false;
+            }
+
+            $this->notifyConnectionEnd(new Event\TlsHandshakeFailed(
+                localAddress: $socket->localAddress,
+                remoteAddress: $socket->remoteAddress,
+                error: $error,
+            ));
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private function notifyConnectionEnd(
+        Event\ConnectionClosed|Event\ConnectionHandlingFailed|Event\TlsHandshakeFailed $event,
+    ): void {
+        try {
+            $this->context->dispatcher->dispatch($event);
+        } catch (Cancelled $error) {
+            throw $error;
+        } catch (\Throwable $error) {
+            $message = \sprintf(
+                '%s subscriber failed: %s %s',
+                $event::class,
+                get_debug_type($error),
+                quote($error->getMessage()),
+            );
+
+            if (!$event instanceof Event\ConnectionClosed) {
+                $cause = $event->error;
+                $message .= \sprintf('; original error: %s %s', get_debug_type($cause), quote($cause->getMessage()));
+            }
+
+            try {
+                error_log($message);
+            } catch (Cancelled $cancelled) {
+                throw $cancelled;
+            } catch (\Throwable) {
+                // A failing log destination exhausts the fallback for this connection.
+            }
+        }
+    }
+}

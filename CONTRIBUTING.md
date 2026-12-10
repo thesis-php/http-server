@@ -20,7 +20,7 @@ Use Git, Docker and Make. Containers use the monorepo's PHP version.
 
 1. Fork [thesis-php/thesis](https://github.com/thesis-php/thesis) and clone your fork.
 2. Install the dependencies: `make i`.
-3. Change the code in `packages/http-server/src/` and its tests in `packages/http-server/tests/`.
+3. Change the code in `packages/http-server/`.
    Cover each change with a test.
 4. Check the package while you work:
    - `make test P=http-server` runs its tests and starts the services they need,
@@ -31,7 +31,7 @@ Use Git, Docker and Make. Containers use the monorepo's PHP version.
    Leave version headings to the maintainers.
 6. If you changed `packages/http-server/package.php` (dependencies, description, keywords),
    run `make sync` and commit the generated files: CI fails on any difference.
-7. Run `make check`, which runs everything CI runs, and open a pull request to `main`
+7. Run `make check` for style, Rector, PHPStan, dependencies and tests. Open a pull request to `main`
    in the monorepo.
 
 The rules of the code and of the monorepo are in
