@@ -14,7 +14,7 @@ use Thesis\Http\Status;
  *
  * @api
  */
-final readonly class JsonErrorHandler implements ErrorHandler
+final readonly class ProblemDetails implements ErrorHandler
 {
     public function handleError(int $status, Request $request): Response
     {

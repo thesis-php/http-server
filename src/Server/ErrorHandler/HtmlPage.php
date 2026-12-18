@@ -12,7 +12,7 @@ use Thesis\Http\Status;
 /**
  * @api
  */
-final readonly class HtmlErrorHandler implements ErrorHandler
+final readonly class HtmlPage implements ErrorHandler
 {
     public function handleError(int $status, Request $request): Response
     {

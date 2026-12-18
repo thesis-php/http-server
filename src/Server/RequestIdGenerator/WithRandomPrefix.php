@@ -13,7 +13,7 @@ use Thesis\Http\Server\RequestIdGenerator;
  *
  * @api
  */
-final class RandomPrefixed implements RequestIdGenerator
+final class WithRandomPrefix implements RequestIdGenerator
 {
     private ?string $prefix = null;
 

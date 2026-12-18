@@ -12,7 +12,7 @@ use function Thesis\Time\toMsFloat;
 /**
  * @api
  */
-final readonly class Log implements Subscriber
+final readonly class ServerLog implements Subscriber
 {
     public function __construct(
         private LoggerInterface $logger,
